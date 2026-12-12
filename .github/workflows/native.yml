@@ -1,0 +1,69 @@
+name: native build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'release version, e.g. 1.0.0 (the tag becomes v1.0.0)'
+        required: true
+      publish:
+        description: 'publish: create/refresh the release and upload the assets'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['src/**', 'CMakeLists.txt', '.github/workflows/native.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+      - name: build (static)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBYTR_STATIC=ON
+          cmake --build build
+      - name: sanity
+        run: |
+          ./build/bytrader help
+          ./build/bytrader version
+          file build/bytrader | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: bytrader-linux64, path: build/bytrader}
+
+  windows:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-mingw-w64-x86-64
+      - name: build (static mingw)
+        run: |
+          mkdir -p obj
+          for f in src/lzma/*.c; do x86_64-w64-mingw32-gcc -std=c11 -O2 -DZ7_ST -Isrc/lzma -c "$f" -o "obj/$(basename "$f" .c).o"; done
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -DZ7_ST -Isrc -Isrc/lzma src/main.cpp src/bytr.cpp src/bytr2.cpp src/sha256.cpp src/delta.cpp src/lzma2.cpp obj/*.o -static -o build/bytrader.exe
+      - name: sanity
+        run: file build/bytrader.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: bytrader-win64, path: build/bytrader.exe}
+
+  release:
+    needs: [linux, windows]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: ByTrader v${{ inputs.version }}
+          files: |
+            bytrader-linux64/bytrader
+            bytrader-win64/bytrader.exe
