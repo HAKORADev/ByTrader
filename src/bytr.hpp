@@ -58,9 +58,11 @@ struct ResultPaths {
 
 // targets: (path, version) pairs in creation order
 std::vector<u8> create_file(const std::string& base_path,
+                            const std::string& base_ver,
                             const std::vector<std::pair<std::string, std::string>>& targets,
                             Dir dir, bool compress);
 std::vector<u8> create_folder(const std::string& base_path,
+                              const std::string& base_ver,
                               const std::vector<std::pair<std::string, std::string>>& targets,
                               Dir dir, bool compress);
 

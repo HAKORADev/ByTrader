@@ -23,11 +23,36 @@ bytrader credef up base "v1.0" target "v1.1" target "v1.2" result "patches/" com
 bytrader update "game.exe" patch "game_1723456.bytr"
 bytrader downgrade "v1.2" patch "patches.bytr"
 
+# auto / drop mode — also what happens when you drop a .bytr onto
+# bytrader.exe in Explorer
+bytrader "game_1723456.bytr"          # resolves the target under the folder
+                                     # bytrader itself lives in, validates by
+                                     # hash, applies, skips if already latest
+bytrader check "game_1723456.bytr"    # same, but nothing is written
+bytrader "patch.bytr" root "C:/Games/MyGame"   # search a specific folder
+
 # inspect (versions, sizes, hashes, delta sizes)
 bytrader info "file.bytr"
-bytrader file.bytr
 bytrader help
 ```
+
+## Drop / auto mode
+
+Put `bytrader.exe` anywhere inside the app folder (root or a subfolder),
+drop a `.bytr` patch on it (or run `bytrader patch.bytr`), and it:
+
+1. resolves what to patch under the folder bytrader lives in — recorded
+   names first, then a name scan, then the folder bytrader sits in itself
+2. validates every candidate **by SHA-256** before touching anything —
+   names are hints, the hash decides
+3. applies the patch, or skips cleanly when the target is already at the
+   newest recorded version; intermediate states are stepped back to the
+   base first (when the patch carries a downgrade delta)
+4. errors clearly when nothing matches: not found, content mismatch, or
+   ambiguous matches are reported, never guessed
+
+Library users get the same behavior from C: see `include/bytrader.h` and
+[LIBRARY.md](LIBRARY.md) (`bt_apply_auto`).
 
 ## The .bytr format
 
@@ -51,8 +76,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBYTR_STATIC=ON
 cmake --build build
 ```
 
-or plain: `g++ -std=c++17 -O2 -DZ7_ST -Isrc -Isrc/lzma src/main.cpp src/bytr.cpp src/bytr2.cpp src/sha256.cpp src/delta.cpp src/lzma2.cpp src/lzma/*.c -o bytrader`
-(LZMA SDK C files compile as C; the SDK is public domain, this repo is MIT.)
+That also builds `libbytrader_core.a` (the embeddable static library with
+the C API from `include/bytrader.h`). Windows cross build:
+`x86_64-w64-mingw32-cmake -S . -B build-win ...` or compile `src/lzma/*.c`
+with a C compiler and the rest with `x86_64-w64-mingw32-g++` (see the
+`-static` option in CMakeLists.txt).
 
 ## License
 

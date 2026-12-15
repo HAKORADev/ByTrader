@@ -163,10 +163,12 @@ std::vector<u8> folder_manifest_hash(const std::string& dir,
 // ---------------------------------------------------------------- creators
 
 std::vector<u8> create_file(const std::string& base_path,
+                            const std::string& base_ver,
                             const std::vector<std::pair<std::string, std::string>>& targets,
                             Dir dir, bool compress) {
     std::vector<u8> base = read_file(base_path);
     Desc bd;
+    bd.ver = base_ver;
     bd.name = basename_of(base_path);
     bd.size = u64(base.size());
     {
@@ -256,6 +258,7 @@ static void put_op(std::vector<u8>& r, u8 op, const std::string& rel,
 }
 
 std::vector<u8> create_folder(const std::string& base_path,
+                              const std::string& base_ver,
                               const std::vector<std::pair<std::string, std::string>>& targets,
                               Dir dir, bool compress) {
     std::vector<FileHash> base_files;
@@ -268,6 +271,7 @@ std::vector<u8> create_folder(const std::string& base_path,
     }
 
     Desc bd;
+    bd.ver = base_ver;
     bd.name = basename_of(base_path);
     bd.size = base_total;
     memcpy(bd.sha, bsha.data(), 32);

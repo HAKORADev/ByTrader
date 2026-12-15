@@ -7,10 +7,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(BYTR_STATIC "build a fully static binary" ON)
 
-add_executable(bytrader
-  src/main.cpp
+# core library: everything except the CLI front-end. Embed it in a launcher,
+# installer or game via include/bytrader.h (see LIBRARY.md).
+add_library(bytrader_core STATIC
   src/bytr.cpp
   src/bytr2.cpp
+  src/auto.cpp
   src/sha256.cpp
   src/delta.cpp
   src/lzma2.cpp
@@ -25,9 +27,14 @@ add_executable(bytrader
   src/lzma/CpuArch.c
   src/lzma/Alloc.c
 )
+target_include_directories(bytrader_core
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(bytrader_core PUBLIC Z7_ST Z7_LONG_VERSION=0)
+target_compile_options(bytrader_core PRIVATE -O2 -Wall)
 
+add_executable(bytrader src/main.cpp)
+target_link_libraries(bytrader PRIVATE bytrader_core)
 target_compile_options(bytrader PRIVATE -O2 -Wall)
-target_compile_definitions(bytrader PRIVATE Z7_ST Z7_LONG_VERSION=0)
 
 if(BYTR_STATIC)
   if(WIN32 OR MINGW)
@@ -36,3 +43,8 @@ if(BYTR_STATIC)
     target_link_options(bytrader PRIVATE -static-libstdc++ -static-libgcc)
   endif()
 endif()
+
+install(TARGETS bytrader bytrader_core
+        RUNTIME DESTINATION bin
+        ARCHIVE DESTINATION lib)
+install(FILES include/bytrader.h DESTINATION include)

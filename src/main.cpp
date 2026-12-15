@@ -1,4 +1,5 @@
 // ByTrader — main.cpp: CLI (one-line keyword style).
+#include "auto.hpp"
 #include "bytr.hpp"
 #include "sha256.hpp"
 
@@ -29,9 +30,14 @@ static const char* HELP =
     "  bytrader update \"file-or-folder\" patch \"file.bytr\" [target \"ver\"]\n"
     "  bytrader downgrade \"file-or-folder\" patch \"file.bytr\"\n"
     "  bytrader \"file-or-folder\" patch \"file.bytr\"   (auto by hash)\n"
+    "auto (drop mode — also what happens when a .bytr is dropped on the exe):\n"
+    "  bytrader \"patch.bytr\" [root \"dir\"]\n"
+    "    resolves what to patch under the folder bytrader lives in (or the\n"
+    "    given root), validates every path by hash, applies, and skips\n"
+    "    cleanly if the target is already at the newest recorded version\n"
+    "  bytrader check \"patch.bytr\" [root \"dir\"]  (resolve + validate only)\n"
     "inspect:\n"
     "  bytrader info \"a.bytr\" [\"b.bytr\" ...]\n"
-    "  bytrader \"a.bytr\"                      (same as info)\n"
     "help:\n"
     "  bytrader help\n";
 
@@ -82,6 +88,26 @@ static void print_result(const ResultPaths& rp) {
     for (auto& u : rp.unknown) std::cout << "  ignored : " << u << "\n";
 }
 
+static int run_auto(const std::string& bytr, const std::string& root,
+                    bool dry) {
+    AutoResult r = auto_apply(bytr, root, dry);
+    if (!r.ok) {
+        std::fprintf(stderr, "bytrader: error: %s\n", r.error.c_str());
+        return 1;
+    }
+    std::cout << "patch     : " << bytr << "\n";
+    std::cout << "root      : " << r.root << "\n";
+    std::cout << (r.kind ? "folder    : " : "target    : ") << r.what << "\n";
+    std::cout << "state     : " << r.message << "\n";
+    if (r.written) std::cout << "written   : " << r.written << "\n";
+    if (r.deleted) std::cout << "deleted   : " << r.deleted << "\n";
+    if (r.kept) std::cout << "kept      : " << r.kept << " already correct\n";
+    if (r.unknown)
+        std::cout << "untouched : " << r.unknown << " (content not recognized)\n";
+    if (r.dry_run) std::cout << "(dry run — nothing written)\n";
+    return 0;
+}
+
 int run(int argc, char** argv) {
     if (argc < 2) {
         help();
@@ -108,15 +134,36 @@ int run(int argc, char** argv) {
         return 0;
     }
 
-    // bare .bytr path(s) -> info
-    if (cmd.size() > 5 && cmd.substr(cmd.size() - 5) == ".bytr") {
-        for (int i = 1; i < argc; i++) {
-            std::string p = unquote(argv[i]);
-            Bytr b = parse(p);
-            std::cout << info_string(b, p);
-            if (i + 1 < argc) std::cout << "\n";
+    if (cmd == "check") {
+        if (argc < 3) throw Fail("check needs a .bytr path");
+        std::string bytr = unquote(argv[2]);
+        std::string root;
+        for (int i = 3; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "root") {
+                if (i + 1 >= argc) throw Fail("root needs a directory argument");
+                root = unquote(argv[++i]);
+                continue;
+            }
+            throw Fail("unexpected argument: " + a);
         }
-        return 0;
+        return run_auto(bytr, root, true);
+    }
+
+    // bare .bytr path(s) -> auto-apply (drop mode: resolve under the folder
+    // bytrader lives in, hash-validate, apply or skip-if-latest)
+    if (cmd.size() > 5 && cmd.substr(cmd.size() - 5) == ".bytr") {
+        std::string root;
+        for (int i = 2; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "root") {
+                if (i + 1 >= argc) throw Fail("root needs a directory argument");
+                root = unquote(argv[++i]);
+                continue;
+            }
+            throw Fail("unexpected argument: " + a);
+        }
+        return run_auto(cmd, root, false);
     }
 
     if (cmd == "credeo" || cmd == "credef" || cmd == "crede") {
@@ -189,12 +236,12 @@ int run(int argc, char** argv) {
             }
             throw Fail("unexpected argument: " + a);
         }
-        (void)base_ver;
         if (base.empty()) throw Fail("missing base \"path\"");
         if (targets.empty()) throw Fail("missing target \"path\"");
         std::string out_path = resolve_result_path(base, result_arg);
-        std::vector<u8> blob = want_dir ? create_folder(base, targets, dir, compress)
-                                        : create_file(base, targets, dir, compress);
+        std::vector<u8> blob = want_dir
+            ? create_folder(base, base_ver, targets, dir, compress)
+            : create_file(base, base_ver, targets, dir, compress);
         write_file(out_path, blob.data(), blob.size());
         Bytr check = parse(out_path);
         std::cout << "wrote " << out_path << " (" << hsize(u64(blob.size()))
