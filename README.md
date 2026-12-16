@@ -63,8 +63,15 @@ bytrader "patch.bytr" root "D:\Games\MyGame" force
 An exe installed in `Program Files\ByTrader` (or `/opt/ByTrader`,
 `/usr/local/ByTrader` — folder name matched case-insensitively) is
 recognized as the install home and auto-generates a commented
-`settings.ini` next to itself once. Portable copies never create one, but
-a hand-written `settings.ini` is read wherever the exe lives. Keys:
+`settings.ini` next to itself once. Install folders are usually not
+writable by normal users (Program Files needs elevation, /opt is
+root-owned); in that case the file is written to the user config folder
+instead (`%APPDATA%\ByTrader\settings.ini` on Windows,
+`~/.config/bytrader/settings.ini` on Linux) and read from there
+automatically — an installed copy always ends up with a settings.ini.
+Portable copies never create one, but a hand-written `settings.ini` is
+read wherever the exe lives (one next to the exe wins over the config
+folder). Keys:
 
 ```ini
 force = off           ; on = content matching without the force keyword

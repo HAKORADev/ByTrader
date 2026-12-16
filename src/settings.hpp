@@ -9,6 +9,14 @@
 // portable copies never write one (but a hand-made settings.ini is always
 // read, wherever the exe lives).
 //
+// An installed copy usually cannot write INSIDE its home: Program Files on
+// Windows needs elevation and /opt on Linux is root-owned. When the ini
+// cannot be created next to the exe, ByTrader falls back to the user's
+// config folder (%APPDATA%\ByTrader on Windows, XDG_CONFIG_HOME/bytrader
+// or ~/.config/bytrader on Linux) and reads that one automatically. So an
+// installed copy always ends up with a settings.ini — just possibly in the
+// config folder instead of the install folder.
+//
 // settings.ini keys (all optional, one per line, "key = value"):
 //   force           — content matching opt-in (see auto.cpp)
 //   compress        — default compression for created patches
@@ -20,6 +28,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -103,6 +113,28 @@ inline std::string home_dir_for(const std::string& exe_path_str) {
 // the exe's own home ("", unless the exe is installed at home)
 inline std::string exe_home() { return home_dir_for(exe_path()); }
 
+// user-writable config folder for the fallback settings.ini of an installed
+// copy whose home folder itself is not writable ("" when it cannot be
+// resolved). Pure-ish: reads the environment, no filesystem access —
+// unit-tested by the battery harness (T26c).
+inline std::string config_dir_for() {
+#if defined(_WIN32)
+    char buf[MAX_PATH + 2] = {};
+    DWORD n = GetEnvironmentVariableA("APPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::filesystem::path p = std::filesystem::path(std::string(buf)) / "ByTrader";
+        return p.string();
+    }
+    return "";
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) return std::string(xdg) + "/bytrader";
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::string(home) + "/.config/bytrader";
+    return "";
+#endif
+}
+
 inline bool st_truthy(const std::string& v) {
     std::string x = st_lower_slashes(v);
     return x == "on" || x == "1" || x == "true" || x == "yes";
@@ -137,23 +169,44 @@ inline Settings load_settings_dir(const std::string& dir) {
     return s;
 }
 
-// process-wide settings: read once from the exe's own folder
+// process-wide settings: read once — the exe's own folder wins, and an
+// installed copy without one falls back to the config-folder ini that
+// ensure_home_settings may have written there
 inline const Settings& settings() {
-    static Settings s = load_settings_dir(
-        std::filesystem::path(exe_path()).parent_path().string());
+    static Settings s = [] {
+        Settings s = load_settings_dir(
+            std::filesystem::path(exe_path()).parent_path().string());
+        if (s.have_file) return s;
+        if (!exe_home().empty()) {
+            std::string cfg = config_dir_for();
+            if (!cfg.empty()) return load_settings_dir(cfg);
+        }
+        return s;
+    }();
     return s;
 }
 
 // generate the commented default settings.ini — ONLY called for an exe
-// living in its install home (see ensure_home_settings)
-inline std::string default_settings_ini(const std::string& home) {
+// living in its install home (see ensure_home_settings). fallback=true
+// marks the copy written to the user config folder because the install
+// folder itself is not writable (Program Files / /opt without elevation).
+inline std::string default_settings_ini(const std::string& home,
+                                        bool fallback = false) {
     std::string r;
     r += "# ByTrader settings\n";
-    r += "# This file exists because ByTrader is installed in its home\n";
-    r += "# (" + home + "). Portable copies never create it; delete any line\n";
-    r += "# to fall back to that key's built-in default. Values are on/off\n";
-    r += "# (1/0/true/false/yes/no are also accepted); blank lines and #-\n";
-    r += "# or ;-comments are ignored.\n";
+    if (fallback) {
+        r += "# This file exists because ByTrader is installed in its home\n";
+        r += "# (" + home + "), which normal users cannot write in, so the\n";
+        r += "# settings live here instead. ByTrader finds this file\n";
+        r += "# automatically; delete any line to fall back to that key's\n";
+        r += "# built-in default.\n";
+    } else {
+        r += "# This file exists because ByTrader is installed in its home\n";
+        r += "# (" + home + "). Portable copies never create it; delete any line\n";
+        r += "# to fall back to that key's built-in default.\n";
+    }
+    r += "# Values are on/off (1/0/true/false/yes/no are also accepted);\n";
+    r += "# blank lines and #- or ;-comments are ignored.\n";
     r += "\n";
     r += "# force — content matching. off: only files/folders whose recorded\n";
     r += "#   NAME matches the patch are touched (default). on: renamed or\n";
@@ -173,16 +226,45 @@ inline std::string default_settings_ini(const std::string& home) {
     return r;
 }
 
-// create settings.ini when (and only when) the exe is at its install home
+// create settings.ini when (and only when) the exe is at its install home.
+// First choice is the home folder itself; installed folders (Program Files,
+// /opt) are usually not writable without elevation, so the file then goes
+// to the user config folder instead. Only when even that fails does the
+// user see a message — silently losing the ini was the session-47c bug.
 inline void ensure_home_settings() {
     std::string home = exe_home();
     if (home.empty()) return;
     std::filesystem::path ini = std::filesystem::path(home) / "settings.ini";
     std::error_code ec;
     if (std::filesystem::exists(ini, ec)) return;
-    std::ofstream f(ini);
-    if (!f) return;
-    f << default_settings_ini(home);
+    {
+        std::ofstream f(ini);
+        if (f) {
+            f << default_settings_ini(home);
+            return;
+        }
+    }
+    std::string cfg = config_dir_for();
+    if (!cfg.empty()) {
+        std::filesystem::path cini = std::filesystem::path(cfg) / "settings.ini";
+        if (!std::filesystem::exists(cini, ec)) {
+            std::error_code mk;
+            std::filesystem::create_directories(
+                std::filesystem::path(cfg), mk);
+            std::ofstream f(cini);
+            if (f) {
+                f << default_settings_ini(home, true);
+                return;
+            }
+        } else {
+            return;  // fallback file already there — nothing to do
+        }
+    }
+    std::fprintf(stderr,
+                 "bytrader: installed at home %s but settings.ini could "
+                 "not be created (tried the install folder and %s)\n",
+                 home.c_str(),
+                 cfg.empty() ? "the user config folder" : cfg.c_str());
 }
 
 }  // namespace byt
