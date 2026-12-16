@@ -17,6 +17,7 @@
 //           manifest hash decides.
 #include "auto.hpp"
 #include "bytr.hpp"
+#include "settings.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -42,7 +43,7 @@
 namespace byt {
 namespace fs = std::filesystem;
 
-static const char* BT_VERSION = "ByTrader 1.2";
+static const char* BT_VERSION = "ByTrader 1.1.1";
 
 std::string exe_dir() {
     std::error_code ec;
@@ -101,6 +102,25 @@ static bool is_program_files(const std::string& dir) {
     return false;
 }
 
+
+// session-47 prune law: discovery NEVER walks "Program Files" (any case,
+// both variants) or the tool's own install home — a patcher must not go
+// trawling system install trees, and an exe at home must not scan itself.
+static bool pruned_dir_name(const std::string& name) {
+    std::string n;
+    n.reserve(name.size());
+    for (char c : name) n += char(std::tolower(static_cast<unsigned char>(c)));
+    return n == "program files" || n == "program files (x86)";
+}
+static bool pruned_dir(const std::string& abs_norm_path) {
+    if (pruned_dir_name(fs::path(abs_norm_path).filename().string()))
+        return true;
+    static const std::string home = exe_home();
+    if (!home.empty() &&
+        (abs_norm_path == home || abs_norm_path.rfind(home + "/", 0) == 0))
+        return true;
+    return false;
+}
 
 static bool sha_of_file(const std::string& path, u8 out[32]) {
     try {
@@ -190,7 +210,10 @@ static std::vector<std::string> file_candidates(const Bytr& b,
             while (it != end && visited < 200000) {
                 std::error_code e2;
                 const fs::directory_entry& e = *it;
-                if (e.is_regular_file(e2) &&
+                if (e.is_directory(e2) &&
+                    pruned_dir(norm(e.path())))
+                    it.disable_recursion_pending();  // prune law
+                else if (e.is_regular_file(e2) &&
                     bases.count(e.path().filename().string()))
                     push(e.path());
                 it.increment(ec);
@@ -243,7 +266,9 @@ static std::vector<Found> discover_files_by_hash(const Bytr& b,
         std::error_code e2;
         const fs::directory_entry& e = *it;
         std::string p = norm(e.path());
-        if (e.is_regular_file(e2) && size_plausible(p, b)) plaus.push_back(p);
+        if (e.is_directory(e2) && pruned_dir(p))
+            it.disable_recursion_pending();  // prune law
+        else if (e.is_regular_file(e2) && size_plausible(p, b)) plaus.push_back(p);
         it.increment(ec);
         if (ec) break;
         visited++;
@@ -275,6 +300,7 @@ static u64 dir_total(const fs::path& d, std::map<std::string, u64>* out,
         std::error_code e2;
         const fs::directory_entry& e = *it;
         if (e.is_directory(e2) && depth < 32) {
+            if (pruned_dir(norm(e.path()))) continue;  // prune law
             total += dir_total(e.path(), out, statted, depth + 1);
         } else if (e.is_regular_file(e2)) {
             u64 sz = u64(fs::file_size(e.path(), e2));
@@ -373,12 +399,16 @@ static void build_need_input(AutoResult& r, const Bytr& b, bool mismatch_note,
 }
 
 AutoResult auto_apply(const std::string& bytr_path,
-                      const std::string& root_override, bool dry_run) {
+                      const std::string& root_override, bool dry_run,
+                      bool force_kw) {
     AutoResult r;
     r.dry_run = dry_run;
     try {
         Bytr b = parse(bytr_path);
         r.kind = b.kind == 1 ? 1 : 0;
+        // session-47: content matching is OPT-IN — the trailing `force`
+        // keyword or settings.ini `force = on` unlocks it
+        bool force = force_kw || settings().force;
 
         // ---- roots, best first. An explicit root override scopes the whole
         // search to that root only.
@@ -473,8 +503,19 @@ AutoResult auto_apply(const std::string& bytr_path,
                 // session-46 content discovery: a renamed file (or a copy
                 // under another name elsewhere in the root) still matches
                 // its recorded SHA-256 — find it without the name.
+                // session-47: content matching is OPT-IN — without `force`
+                // the match is reported and LEFT UNTOUCHED.
                 for (auto& root : roots) {
                     std::vector<Found> f = discover_files_by_hash(b, root);
+                    if (!f.empty() && !force) {
+                        r.error = "content matching is opt-in: " +
+                                  std::to_string(f.size()) +
+                                  " file(s) under " + root +
+                                  " match this patch by content — run the "
+                                  "command again ending with the keyword "
+                                  "force (or set force = on in settings.ini)";
+                        return r;
+                    }
                     if (f.size() > 1) {
                         r.error = "ambiguous: " + std::to_string(f.size()) +
                                   " files match the recorded states under " +
@@ -645,11 +686,21 @@ AutoResult auto_apply(const std::string& bytr_path,
         if (what.empty()) {
             // session-46 content discovery: a renamed folder keeps its
             // manifest hash — find it under the roots without the name.
+            // session-47: opt-in — refuse without `force`, untouched.
             bool folder_by_content = false;
             for (auto& root : roots) {
                 bool deliberate = scoped || root == exe_root;
                 std::vector<Found> f =
                     discover_folders_by_hash(b, root, deliberate);
+                if (!f.empty() && !force) {
+                    r.error = "content matching is opt-in: " +
+                              std::to_string(f.size()) +
+                              " folder(s) under " + root +
+                              " match this patch by content — run the "
+                              "command again ending with the keyword "
+                              "force (or set force = on in settings.ini)";
+                    return r;
+                }
                 if (f.size() > 1) {
                     r.error = "ambiguous: " + std::to_string(f.size()) +
                               " folders match the recorded states under " +
@@ -807,7 +858,8 @@ extern "C" int bt_apply_auto(const char* bytr_path, const char* root_dir,
         copy_str(out->error, sizeof(out->error), "bytr_path is NULL/empty");
         return 1;
     }
-    AutoResult r = auto_apply(bytr_path, root_dir ? root_dir : "", dry_run != 0);
+    AutoResult r = auto_apply(bytr_path, root_dir ? root_dir : "", dry_run != 0,
+                              false);
     out->ok = r.ok ? 1 : 0;
     out->already_latest = r.already_latest ? 1 : 0;
     out->dry_run = r.dry_run ? 1 : 0;

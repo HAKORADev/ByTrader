@@ -79,7 +79,10 @@ stderr).
 ## Semantics guaranteed by the format
 
 - nothing is written unless the local content hash matches a recorded state
-- a renamed or moved target is still found by content and reported
+- a renamed or moved target is found by content only when it is opted in —
+  the CLI needs the `force` keyword (or `force = on` in settings.ini, which
+  library callers can ship next to their own executable); the C API stays
+  name-based and refuses otherwise
 - patching goes to a temp file, the result hash is verified, then it swaps —
   a failed patch never corrupts the original
 - folder patches only touch recognized files; extras are reported, never

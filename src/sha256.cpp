@@ -136,6 +136,7 @@ void hash_files_parallel(const std::vector<std::string>& paths,
     {
         std::vector<std::array<u8, 32>> tmp;
         if (gpu_hash_files(paths, tmp)) { out = tmp; return; }
+        gpu_clear_run();  // CPU run: no GPU line may print for this op
     }
 #endif
     Pool pool(pool_threads());

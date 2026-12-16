@@ -40,12 +40,41 @@ Everything is decided by SHA-256, not by names:
 - a file or folder is only patched when its content hashes to one of those
   states; anything else is refused
 - if the target was renamed or moved, it is still found by its content and
-  the report says so
+  the report says so — but only when you ask for it: end the command with
+  `force` (see below)
 - if the target is already at the newest recorded version, nothing happens
 - if the target sits at an intermediate version, it is stepped back to the
   base first (when the patch carries a downgrade delta)
 - several copies of the same content under one root are reported as
   ambiguous rather than guessed at
+
+## The force keyword
+
+Content matching is opt-in. A patch against a renamed or moved target is
+refused by default, with a hint; run the same command again with `force`
+at the end and the match is allowed:
+
+```bash
+bytrader "patch.bytr" root "D:\Games\MyGame" force
+```
+
+## settings.ini
+
+An exe installed in `Program Files\ByTrader` (or `/opt/ByTrader`,
+`/usr/local/ByTrader` — folder name matched case-insensitively) is
+recognized as the install home and auto-generates a commented
+`settings.ini` next to itself once. Portable copies never create one, but
+a hand-written `settings.ini` is read wherever the exe lives. Keys:
+
+```ini
+force = off           ; on = content matching without the force keyword
+compress = off        ; on = created patches are LZMA2-compressed by default
+results_folder =      ; default output folder for created patches
+```
+
+Discovery never walks Program Files (either variant) or its own home
+folder, so installing bytrader itself does not put system trees on the
+scan path. The Windows build is 64-bit only.
 
 If nothing resolves (for example the tool sits in Program Files), it asks
 for the folder in the terminal instead of scanning quietly. Scripts and the
@@ -59,6 +88,15 @@ before it replaces the original, so a failed patch never touches your data.
 Folder patches walk the manifest: files with recognized hashes are patched,
 missing ones restored, extra files left alone and reported. The format has
 been stable since 1.0; older patches apply identically.
+
+## GPU
+
+On machines with an NVIDIA driver, folder-manifest hashing and content
+discovery run on the GPU (a batched SHA-256 kernel shipped inside the
+executable — no CUDA toolkit is needed, only the driver). Every run
+prints one status line with the device and VRAM used. Machines without a
+driver use the CPU pool and say nothing; `bytrader gpu` reports what is
+available either way.
 
 ## Embedding
 

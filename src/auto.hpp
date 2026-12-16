@@ -31,8 +31,9 @@ std::string exe_dir();
 
 // Resolve + validate + apply one .bytr. root_override: use this root instead
 // of the bytrader binary's own folder (empty string = auto). dry_run: resolve
-// and report, never write.
+// and report, never write. force_kw: content matching opt-in (the `force`
+// keyword) — settings.ini force=on also unlocks it (see settings.hpp).
 AutoResult auto_apply(const std::string& bytr_path, const std::string& root_override,
-                      bool dry_run);
+                      bool dry_run, bool force_kw = false);
 
 }  // namespace byt

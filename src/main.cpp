@@ -1,6 +1,8 @@
 // ByTrader — main.cpp: CLI (one-line keyword style).
 #include "auto.hpp"
 #include "bytr.hpp"
+#include "gpu.hpp"
+#include "settings.hpp"
 #include "sha256.hpp"
 
 #include <cstring>
@@ -11,7 +13,7 @@ namespace byt {
 namespace fs = std::filesystem;
 
 static const char* HELP =
-    "ByTrader 1.2 — binary differ and patcher. File or folder, any format.\n"
+    "ByTrader 1.1.1 — binary differ and patcher. File or folder, any format.\n"
     "Hash-gated (SHA-256): a delta only applies to the exact state it was\n"
     "made from. MIT. No dependencies.\n"
     "\n"
@@ -25,19 +27,25 @@ static const char* HELP =
     "    bi = both directions in one file. result: a path ending with a\n"
     "    slash is a folder (created if needed); anything else is the output\n"
     "    file (+.bytr). Default: next to the base, first 10 chars of its\n"
-    "    name + _<timestamp_ms>.bytr\n"
+    "    name + _<timestamp_ms>.bytr (settings.ini can change the default\n"
+    "    folder and compression).\n"
     "apply:\n"
     "  bytrader update \"file-or-folder\" patch \"file.bytr\" [target \"ver\"]\n"
     "  bytrader downgrade \"file-or-folder\" patch \"file.bytr\"\n"
     "  bytrader \"file-or-folder\" patch \"file.bytr\"   (auto by hash)\n"
     "auto (drop mode — also what happens when a .bytr is dropped on the exe):\n"
-    "  bytrader \"patch.bytr\" [root \"dir\"]\n"
+    "  bytrader \"patch.bytr\" [root \"dir\"] [force]\n"
     "    resolves what to patch under the folder bytrader lives in (or the\n"
     "    given root), validates every path by hash, applies, and skips\n"
-    "    cleanly if the target is already at the newest recorded version\n"
-    "  bytrader check \"patch.bytr\" [root \"dir\"]  (resolve + validate only)\n"
+    "    cleanly if the target is already at the newest recorded version.\n"
+    "    force: opt-in — also match targets by their SHA-256 content, so\n"
+    "    renamed or moved files and folders are found too. Without it, a\n"
+    "    content-only match is reported and left untouched.\n"
+    "  bytrader check \"patch.bytr\" [root \"dir\"] [force]  (resolve + validate)\n"
     "inspect:\n"
     "  bytrader info \"a.bytr\" [\"b.bytr\" ...]\n"
+    "gpu:\n"
+    "  bytrader gpu           (CUDA device report — the hashing backend)\n"
     "help:\n"
     "  bytrader help\n";
 
@@ -88,6 +96,14 @@ static void print_result(const ResultPaths& rp) {
     for (auto& u : rp.unknown) std::cout << "  ignored : " << u << "\n";
 }
 
+static void print_gpu_line() {
+    GpuRun g = gpu_last_run();
+    if (!g.used) return;
+    std::cout << "gpu       : " << g.device << " — hashed " << g.files
+              << " files, VRAM used " << hsize(g.vram_used) << " of "
+              << hsize(g.vram_total) << "\n";
+}
+
 #if defined(_WIN32)
 #include <io.h>
 static bool stdin_is_tty() { return _isatty(0) != 0; }
@@ -97,8 +113,8 @@ static bool stdin_is_tty() { return isatty(0) == 1; }
 #endif
 
 static int run_auto(const std::string& bytr, const std::string& root,
-                    bool dry) {
-    AutoResult r = auto_apply(bytr, root, dry);
+                    bool dry, bool force_kw) {
+    AutoResult r = auto_apply(bytr, root, dry, force_kw);
     // session-45 (Program-Files law): when the tool cannot resolve the
     // target and the user can help, wait for a folder path. Works when the
     // .bytr is double-clicked (console stays open) or dropped on the exe.
@@ -118,7 +134,7 @@ static int run_auto(const std::string& bytr, const std::string& root,
             line.erase(line.begin());
         if (line.empty()) break;
         asks++;
-        r = auto_apply(bytr, line, dry);
+        r = auto_apply(bytr, line, dry, force_kw);
     }
     if (!r.ok && r.need_input && !stdin_is_tty()) {
         // not interactive: surface the ask in the error text
@@ -146,10 +162,16 @@ static int run_auto(const std::string& bytr, const std::string& root,
     if (r.unknown)
         std::cout << "untouched : " << r.unknown << " (content not recognized)\n";
     if (r.dry_run) std::cout << "(dry run — nothing written)\n";
+    print_gpu_line();
     return 0;
 }
 
 int run(int argc, char** argv) {
+    // install-home law: an exe living in <Program Files>\ByTrader (or
+    // /opt/ByTrader, /usr/local/ByTrader) generates its commented
+    // settings.ini once; portable copies never write one
+    ensure_home_settings();
+
     if (argc < 2) {
         help();
         return 0;
@@ -161,8 +183,13 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (cmd == "version" || cmd == "--version") {
-        std::cout << "ByTrader 1.2\n";
+        std::cout << "ByTrader 1.1.1\n";
         return 0;
+    }
+
+    if (cmd == "gpu") {
+        std::cout << gpu_report();
+        return gpu_available() ? 0 : 1;
     }
 
     if (cmd == "info") {
@@ -179,6 +206,7 @@ int run(int argc, char** argv) {
         if (argc < 3) throw Fail("check needs a .bytr path");
         std::string bytr = unquote(argv[2]);
         std::string root;
+        bool force_kw = false;
         for (int i = 3; i < argc; i++) {
             std::string a = argv[i];
             if (a == "root") {
@@ -186,15 +214,17 @@ int run(int argc, char** argv) {
                 root = unquote(argv[++i]);
                 continue;
             }
+            if (a == "force") { force_kw = true; continue; }
             throw Fail("unexpected argument: " + a);
         }
-        return run_auto(bytr, root, true);
+        return run_auto(bytr, root, true, force_kw);
     }
 
     // bare .bytr path(s) -> auto-apply (drop mode: resolve under the folder
     // bytrader lives in, hash-validate, apply or skip-if-latest)
     if (cmd.size() > 5 && cmd.substr(cmd.size() - 5) == ".bytr") {
         std::string root;
+        bool force_kw = false;
         for (int i = 2; i < argc; i++) {
             std::string a = argv[i];
             if (a == "root") {
@@ -202,9 +232,10 @@ int run(int argc, char** argv) {
                 root = unquote(argv[++i]);
                 continue;
             }
+            if (a == "force") { force_kw = true; continue; }
             throw Fail("unexpected argument: " + a);
         }
-        return run_auto(cmd, root, false);
+        return run_auto(cmd, root, false, force_kw);
     }
 
     if (cmd == "credeo" || cmd == "credef" || cmd == "crede") {
@@ -217,7 +248,9 @@ int run(int argc, char** argv) {
         std::string base, base_ver;
         std::vector<std::pair<std::string, std::string>> targets;
         std::string result_arg;
-        bool compress = false;
+        // session-47: settings.ini provides the defaults (compress on/off,
+        // results_folder); explicit keywords still win
+        bool compress = settings().compress;
         bool have_dir_token = false;
 
         int i = 2;
@@ -279,7 +312,8 @@ int run(int argc, char** argv) {
         }
         if (base.empty()) throw Fail("missing base \"path\"");
         if (targets.empty()) throw Fail("missing target \"path\"");
-        std::string out_path = resolve_result_path(base, result_arg);
+        std::string out_path = resolve_result_path(
+            base, result_arg.empty() ? settings().results_folder : result_arg);
         std::vector<u8> blob = want_dir
             ? create_folder(base, base_ver, targets, dir, compress)
             : create_file(base, base_ver, targets, dir, compress);
@@ -288,6 +322,7 @@ int run(int argc, char** argv) {
         std::cout << "wrote " << out_path << " (" << hsize(u64(blob.size()))
                   << ")\n";
         std::cout << info_string(check, out_path);
+        print_gpu_line();
         return 0;
     }
 
@@ -316,6 +351,7 @@ int run(int argc, char** argv) {
         ResultPaths rp = apply(b, instr, what, force, want_ver);
         std::cout << "patched with " << instr << "\n";
         print_result(rp);
+        print_gpu_line();
         return 0;
     }
 
@@ -339,6 +375,7 @@ int run(int argc, char** argv) {
             ResultPaths rp = apply(b, instr, what, 0, want_ver);
             std::cout << "patched with " << instr << "\n";
             print_result(rp);
+            print_gpu_line();
             return 0;
         }
     }

@@ -6,8 +6,8 @@
 1 ICON "logo.ico"
 
 1 VERSIONINFO
- FILEVERSION 1,2,0,0
- PRODUCTVERSION 1,2,0,0
+ FILEVERSION 1,1,1,0
+ PRODUCTVERSION 1,1,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -20,13 +20,13 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "HAKORADev"
             VALUE "FileDescription", "ByTrader — binary differ and patcher"
-            VALUE "FileVersion", "1, 2, 0, 0"
+            VALUE "FileVersion", "1, 1, 1, 0"
             VALUE "InternalName", "bytrader"
             VALUE "LegalCopyright", "MIT License (c) 2026 HAKORADev"
             VALUE "OriginalFilename", "bytrader.exe"
             VALUE "ProductName", "ByTrader"
-            VALUE "ProductVersion", "1, 2, 0, 0"
-            VALUE "Comments", "One .bytr, any format. Hash-gated (SHA-256): nothing is patched unless its content matches a recorded state — renamed files and folders are still found by content. Multi-core hashing, streamed apply, path-carrying v2 patches."
+            VALUE "ProductVersion", "1, 1, 1, 0"
+            VALUE "Comments", "One .bytr, any format. Hash-gated (SHA-256): nothing is patched unless its content matches a recorded state. Renamed targets are found by content only with the opt-in force keyword or settings.ini. Multi-core hashing with an NVIDIA CUDA backend, streamed apply, path-carrying v2 patches."
         END
     END
     BLOCK "VarFileInfo"
