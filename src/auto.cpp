@@ -20,6 +20,7 @@
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -40,7 +41,7 @@
 namespace byt {
 namespace fs = std::filesystem;
 
-static const char* BT_VERSION = "ByTrader 1.0";
+static const char* BT_VERSION = "ByTrader 1.1";
 
 std::string exe_dir() {
     std::error_code ec;
@@ -59,6 +60,14 @@ std::string exe_dir() {
     return fs::current_path(ec).string();
 }
 
+// ---- parallel multi-file hashing (all cores) ----
+#include "sha256.hpp"
+
+static void sha_of_files_parallel(const std::vector<std::string>& paths,
+                                  std::vector<std::array<u8, 32>>& out) {
+    hash_files_parallel(paths, out);
+}
+
 static std::string norm(const fs::path& p) {
     std::error_code ec;
     fs::path a = fs::absolute(p, ec);
@@ -67,17 +76,53 @@ static std::string norm(const fs::path& p) {
     while (s.size() > 1 && s.back() == '/') s.pop_back();
     return s;
 }
+// session-45: is dir inside a Program-Files-style install location? Windows
+// checks both %ProgramFiles% and %ProgramFiles(x86)%; unix uses the classic
+// system prefixes. In such a location bytrader does not quietly treat the
+// cwd as a patch zone — it searches the install folder for matching
+// siblings, and if nothing resolves it ASKS the user (need_input).
+static bool is_program_files(const std::string& dir) {
+    std::vector<std::string> prefixes;
+#if defined(_WIN32)
+    char buf[MAX_PATH + 2] = {};
+    for (const char* var : {"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"}) {
+        DWORD n = GetEnvironmentVariableA(var, buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) prefixes.push_back(buf);
+    }
+#else
+    prefixes = {"/usr", "/usr/local", "/opt"};
+#endif
+    std::string d = norm(fs::path(dir));
+    for (auto& pre : prefixes) {
+        std::string np = norm(fs::path(pre));
+        if (np != "/" && d.rfind(np + "/", 0) == 0) return true;
+    }
+    return false;
+}
+
 
 static bool sha_of_file(const std::string& path, u8 out[32]) {
     try {
-        std::vector<u8> d = read_file(path);
-        Sha256 s;
-        s.update(d.data(), d.size());
-        s.finish(out);
+        std::vector<u8> d = hash_file(path);  // streaming (session-45)
+        memcpy(out, d.data(), 32);
         return true;
     } catch (...) {
         return false;
     }
+}
+
+// session-45 size pre-scan law: stat first, hash only plausible targets.
+// The recursive scans surface many same-named files; hashing every one of
+// them was the slow path. A file whose SIZE matches no recorded state can
+// never classify, so it is skipped without touching its bytes.
+static bool size_plausible(const std::string& path, const Bytr& b) {
+    std::error_code ec;
+    u64 sz = u64(fs::file_size(fs::path(path), ec));
+    if (ec) return false;
+    if (sz == b.base.size) return true;
+    for (auto& t : b.targets)
+        if (sz == t.desc.size) return true;
+    return false;
 }
 
 enum { ST_BASE = 0, ST_MID = 1, ST_LAST = 2, ST_UNKNOWN = 3 };
@@ -164,6 +209,40 @@ static AutoResult fill_counts(AutoResult r, const ResultPaths& rp) {
     return r;
 }
 
+// session-45: the "point me at it" prompt builder. Tells the user exactly
+// what to drop: folder name (folder kind) or file name + size + hash prefix
+// (file kind). The hash stays the truth — the path is only a search hint.
+static void build_need_input(AutoResult& r, const Bytr& b, bool mismatch_note,
+                             const std::string& seen) {
+    char buf[512];
+    std::string ask;
+    if (b.kind == 1) {
+        std::string nm = b.base.name;
+        snprintf(buf, sizeof buf,
+                 "This patch expects a folder named \"%s\" (or its already-"
+                 "updated form). %s%s\n"
+                 "Type or paste the folder that CONTAINS it and press Enter> ",
+                 nm.c_str(),
+                 mismatch_note ? "The folder I found does not match the "
+                                 "recorded state. " : "",
+                 seen.empty() ? "" : (std::string("(looked at: ") + seen + ") ").c_str());
+        ask = buf;
+    } else {
+        const Desc* d = b.targets.empty() ? &b.base : &b.targets.back().desc;
+        snprintf(buf, sizeof buf,
+                 "This patch expects a file named \"%s\" (%s bytes, hash %s). "
+                 "%s%s\n"
+                 "Type or paste the FOLDER that contains it and press Enter> ",
+                 d->name.c_str(), hsize(d->size).c_str(),
+                 hash_disp16(d->sha).c_str(),
+                 mismatch_note ? "The file I found has different content. " : "",
+                 seen.empty() ? "" : (std::string("(looked at: ") + seen + ") ").c_str());
+        ask = buf;
+    }
+    r.need_input = true;
+    r.prompt = ask;
+}
+
 AutoResult auto_apply(const std::string& bytr_path,
                       const std::string& root_override, bool dry_run) {
     AutoResult r;
@@ -187,11 +266,25 @@ AutoResult auto_apply(const std::string& bytr_path,
             }
         };
         bool scoped = !root_override.empty();
-        if (scoped) add_root(root_override);
-        if (!scoped) {
+        if (scoped) {
+            // explicit root: the caller knows where to look — hint ignored
+            add_root(root_override);
+        } else {
+            // drop-zone order: bytrader's own folder first (the classic
+            // "put me next to the game" flow), then the v2 origin hint
+            // (same-machine apply), then cwd/bytr-folder when NOT inside a
+            // Program-Files-style install location (session-45 law: never
+            // quietly treat a random cwd as a patch zone from Program Files)
             add_root(exe_dir());
-            add_root(fs::current_path().string());
-            add_root(fs::path(bytr_path).parent_path().string());
+            if (!b.root_hint.empty()) {
+                std::error_code ec;
+                if (fs::exists(fs::path(b.root_hint), ec))
+                    add_root(b.root_hint);
+            }
+            if (!is_program_files(exe_dir())) {
+                add_root(fs::current_path().string());
+                add_root(fs::path(bytr_path).parent_path().string());
+            }
         }
         if (roots.empty()) {
             r.error = "no usable root folder found (give one: bytrader \"" +
@@ -209,18 +302,23 @@ AutoResult auto_apply(const std::string& bytr_path,
             int st = ST_UNKNOWN;
             std::string from_ver;
             std::string mismatch_note;
+            std::string seen_unknown;
             for (auto& root : roots) {
                 std::vector<std::string> cands = file_candidates(b, root);
+                // size pre-scan: hash only plausible targets (session-45)
+                std::vector<std::string> to_hash;
+                for (auto& c : cands)
+                    if (size_plausible(c, b)) to_hash.push_back(c);
+                // parallel hashing across all cores (session-45)
+                std::vector<std::array<u8, 32>> digs;
+                sha_of_files_parallel(to_hash, digs);
                 std::vector<std::tuple<std::string, int, std::string>> known;
                 std::string first_unknown;
-                for (auto& c : cands) {
-                    u8 sha[32];
-                    if (!sha_of_file(c, sha)) continue;
+                for (size_t i = 0; i < to_hash.size(); i++) {
                     std::string ver;
-                    int s = classify_sha(sha, b, &ver);
-                    if (s != ST_UNKNOWN) known.push_back({c, s, ver});
-                    if (first_unknown.empty() && s == ST_UNKNOWN)
-                        first_unknown = c;
+                    int s = classify_sha(digs[i].data(), b, &ver);
+                    if (s != ST_UNKNOWN) known.push_back({to_hash[i], s, ver});
+                    else if (first_unknown.empty()) { first_unknown = to_hash[i]; seen_unknown = to_hash[i]; }
                 }
                 if (known.size() > 1) {
                     r.error = "ambiguous: " + std::to_string(known.size()) +
@@ -253,6 +351,7 @@ AutoResult auto_apply(const std::string& bytr_path,
                               " (put bytrader in the app folder, or give a "
                               "root: bytrader \"" + bytr_path +
                               "\" root \"dir\")";
+                build_need_input(r, b, !mismatch_note.empty(), seen_unknown);
                 return r;
             }
             r.what = what;
@@ -386,6 +485,7 @@ AutoResult auto_apply(const std::string& bytr_path,
             r.error = "nothing to patch: no folder named \"" + nm +
                       "\" found under " + r.root +
                       " (put bytrader in the app folder, or give a root)";
+            build_need_input(r, b, false, "");
             return r;
         }
         r.what = what;

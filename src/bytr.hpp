@@ -40,11 +40,17 @@ struct Target {
 
 struct Bytr {
     u8 kind = 0;
+    u8 format_version = 1;
     bool compressed = false;
     bool has_up = false, has_down = false;
     Desc base;
     std::vector<Target> targets;
     u64 file_size = 0;
+    // v2: WHERE the patched thing lived when the patch was made — the full
+    // path from the disk root down to the containing folder (file kind) or
+    // the patched folder itself (folder kind), e.g. "C:/Games/game-is-me2".
+    // A HINT for resolution only: the SHA-256 decides everything.
+    std::string root_hint;
 };
 
 enum class Dir { Up, Down, Bi };
@@ -92,6 +98,7 @@ std::string hash_disp16(const u8* s);
 // internal (shared between bytr.cpp and bytr2.cpp)
 enum { OP_KEEP = 0, OP_PATCH = 1, OP_ADD = 2, OP_DELETE = 3 };
 void r_desc(const u8* p, size_t& o, size_t n, Desc& d);
+std::string r_str(const u8* p, size_t& o, size_t n);
 std::vector<u8> blob_decode(const Bytr& b, const u8* p, u64 len);
 
 }  // namespace byt

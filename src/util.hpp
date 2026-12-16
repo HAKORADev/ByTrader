@@ -74,6 +74,6 @@ inline std::string hsize(u64 n) {
 }
 
 // sha256 hex, first 16 chars (display form)
-inline std::string hash_disp(const u8* sha);
+std::string hash_disp(const u8* sha);
 
 }  // namespace byt

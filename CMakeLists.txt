@@ -14,6 +14,7 @@ add_library(bytrader_core STATIC
   src/bytr2.cpp
   src/auto.cpp
   src/sha256.cpp
+  src/gpu.cpp
   src/delta.cpp
   src/lzma2.cpp
   src/lzma/Lzma2Enc.c
@@ -28,13 +29,21 @@ add_library(bytrader_core STATIC
   src/lzma/Alloc.c
 )
 target_include_directories(bytrader_core
-  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(bytrader_core PUBLIC Z7_ST Z7_LONG_VERSION=0)
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/lzma)
+target_compile_definitions(bytrader_core PUBLIC Z7_ST Z7_LONG_VERSION=0 BYTR_HAS_GPU)
 target_compile_options(bytrader_core PRIVATE -O2 -Wall)
 
 add_executable(bytrader src/main.cpp)
 target_link_libraries(bytrader PRIVATE bytrader_core)
 target_compile_options(bytrader PRIVATE -O2 -Wall)
+
+# session-45: app icon + VERSIONINFO for the exe (and thus for associated
+# .bytr files — a terminalophobic user double-clicking a .bytr sees the
+# ByTrader mark, not the blank-exe placeholder). Numeric ID 1 — see bytr.rc.
+if(WIN32 OR MINGW)
+  target_sources(bytrader PRIVATE build/bytr.rc)
+endif()
 
 if(BYTR_STATIC)
   if(WIN32 OR MINGW)

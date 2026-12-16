@@ -55,7 +55,7 @@ typedef struct {
 int bt_apply_auto(const char* bytr_path, const char* root_dir,
                   int dry_run, bt_auto_result* out);
 
-/* "ByTrader 1.0" — same version as the CLI reports. */
+/* "ByTrader 1.1" — same version as the CLI reports. */
 const char* bt_version_string(void);
 
 #ifdef __cplusplus

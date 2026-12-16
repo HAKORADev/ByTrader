@@ -115,3 +115,39 @@ std::string hash_disp(const u8* sha) {
 }
 
 }  // namespace byt
+
+
+// ---- session-45: multi-core hashing --------------------------------------
+#include "parallel.hpp"
+#ifdef BYTR_HAS_GPU
+#include "gpu.hpp"
+#endif
+#include <array>
+#include <cstring>
+
+namespace byt {
+
+void hash_files_parallel(const std::vector<std::string>& paths,
+                         std::vector<std::array<u8, 32>>& out) {
+    out.assign(paths.size(), std::array<u8, 32>{});
+    // session-45: GPU first (NVIDIA driver-only path), CPU pool as the
+    // fallback — same digests either way, the SHA decides nothing here
+#ifdef BYTR_HAS_GPU
+    {
+        std::vector<std::array<u8, 32>> tmp;
+        if (gpu_hash_files(paths, tmp)) { out = tmp; return; }
+    }
+#endif
+    Pool pool(pool_threads());
+    pool.run(unsigned(paths.size()), [&](unsigned i) {
+        try {
+            std::vector<u8> h = hash_file(paths[i]);
+            if (h.size() == 32) memcpy(out[i].data(), h.data(), 32);
+        } catch (...) {
+            // unreadable/missing: leave the all-zero digest (caller treats
+            // it as "no state", exactly like the old per-file try/catch)
+        }
+    });
+}
+
+}  // namespace byt

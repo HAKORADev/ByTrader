@@ -3,6 +3,7 @@
 #include "sha256.hpp"
 #include "delta.hpp"
 #include "lzma2.hpp"
+#include "parallel.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -21,14 +22,20 @@ Bytr parse(const std::string& path) {
     b.file_size = u64(d.size());
     if (d.size() < 12 || d[0] != 'B' || d[1] != 'Y' || d[2] != 'T' || d[3] != 'R')
         throw Fail("not a .bytr file (bad magic): " + path);
-    if (d[4] != 1) throw Fail("unsupported .bytr version: " + std::to_string(d[4]));
+    if (d[4] != 1 && d[4] != 2)
+        throw Fail("unsupported .bytr version: " + std::to_string(d[4]));
     b.kind = d[5];
     if (b.kind > 1) throw Fail("bad kind byte in: " + path);
     b.compressed = (d[6] & 1) != 0;
     b.has_up = (d[6] & 2) != 0;
     b.has_down = (d[6] & 4) != 0;
+    b.format_version = d[4];
     u32 n = r_u32(d.data() + 8);
     size_t o = 12;
+    if (d[4] >= 2) {
+        // v2: full path hint from the disk root to the patched item's folder
+        b.root_hint = r_str(d.data(), o, d.size());
+    }
     r_desc(d.data(), o, d.size(), b.base);
     for (u32 i = 0; i < n; i++) {
         Target t;
@@ -58,10 +65,15 @@ std::string info_string(const Bytr& b, const std::string& path) {
     snprintf(buf, sizeof buf, "file        : %s (%s)\n", path.c_str(),
              byt::hsize(b.file_size).c_str());
     r += buf;
-    snprintf(buf, sizeof buf, "format      : BYTR v1 | kind=%s | payloads=%s\n",
-             b.kind == 1 ? "folder" : "file",
+    snprintf(buf, sizeof buf, "format      : BYTR v%u | kind=%s | payloads=%s\n",
+             unsigned(b.format_version), b.kind == 1 ? "folder" : "file",
              b.compressed ? "LZMA2-9" : "raw");
     r += buf;
+    if (!b.root_hint.empty()) {
+        snprintf(buf, sizeof buf, "origin      : %s (path hint — the SHA-256 decides)\n",
+                 b.root_hint.c_str());
+        r += buf;
+    }
     snprintf(buf, sizeof buf, "directions  : %s%s%s\n", b.has_up ? "up " : "",
              b.has_down ? "down " : "", (!b.has_up && !b.has_down) ? "(none)" : "");
     r += buf;
@@ -124,13 +136,12 @@ void atomic_replace(const std::string& tmp, const std::string& dst) {
 
 void apply_file(const Bytr& b, const std::vector<u8>& data, const std::string& what,
                 int force, const std::string& want_version, ResultPaths& rp) {
-    std::vector<u8> cur = read_file(what);
+    // session-45 RAM law: the file never enters memory whole. Hash it
+    // streaming; the delta runs base-on-disk -> temp-on-disk with a running
+    // digest; only the (small) ops blob lives in RAM.
+    std::vector<u8> cur_h = hash_file(what);
     u8 cur_sha[32];
-    {
-        Sha256 s;
-        s.update(cur.data(), cur.size());
-        s.finish(cur_sha);
-    }
+    memcpy(cur_sha, cur_h.data(), 32);
 
     // choose direction + target
     bool down = force == 2;
@@ -178,19 +189,36 @@ void apply_file(const Bytr& b, const std::vector<u8>& data, const std::string& w
     }
 
     Loaded l = load_blob(b, data, *chosen, down);
-    std::vector<u8> out = delta_apply(cur.data(), cur.size(), l.blob);
-    u8 out_sha[32];
-    {
-        Sha256 s;
-        s.update(out.data(), out.size());
-        s.finish(out_sha);
-    }
     const u8* expect = down ? b.base.sha : chosen->desc.sha;
-    if (memcmp(out_sha, expect, 32) != 0)
-        throw Fail(std::string("post-patch hash mismatch — aborting, your "
-                               "file was not touched (expected ") +
-                   hash_disp16(expect) + ", got " + hash_disp16(out_sha) + ")");
-    write_file(tmp_name(what), out.data(), out.size());
+    {
+        std::error_code ec;
+        u64 fsz = u64(fs::file_size(fs::path(what), ec));
+        if (!ec && fsz <= apply_stream_min()) {
+            // small-file fast path: whole-buffer apply (RAM bounded, faster
+            // for the many-small-files case); digest verified before replace
+            std::vector<u8> cur = read_file(what);
+            std::vector<u8> out = delta_apply(cur.data(), cur.size(), l.blob);
+            u8 os2[32];
+            {
+                Sha256 s;
+                s.update(out.data(), out.size());
+                s.finish(os2);
+            }
+            if (memcmp(os2, expect, 32) != 0)
+                throw Fail(std::string("post-patch hash mismatch — aborting, "
+                                       "your file was not touched (expected ") +
+                           hash_disp16(expect) + ", got " + hash_disp16(os2) + ")");
+            write_file(tmp_name(what), out.data(), out.size());
+            atomic_replace(tmp_name(what), what);
+            rp.written.push_back(what);
+            return;
+        }
+    }
+    // streamed apply: base seeks, output streams to a temp with a running
+    // hash; the temp is DELETED on any mismatch (nothing replaces the file
+    // unless the digest matches the recorded target exactly)
+    delta_apply_stream(what, tmp_name(what), l.blob, expect, true,
+                       apply_chunk_size());
     atomic_replace(tmp_name(what), what);
     rp.written.push_back(what);
 }
@@ -300,21 +328,33 @@ void apply_folder(const Bytr& b, const std::vector<u8>& data, const std::string&
                 o += size_t(ops_len);
                 continue;
             }
-            std::vector<u8> base_bytes = read_file(abs);
             std::vector<u8> ops(p + o, p + o + size_t(ops_len));
             o += size_t(ops_len);
-            std::vector<u8> out = delta_apply(base_bytes.data(),
-                                              base_bytes.size(), ops);
-            u8 os[32];
-            {
-                Sha256 s;
-                s.update(out.data(), out.size());
-                s.finish(os);
-            }
-            if (memcmp(os, to, 32) != 0)
+            std::error_code fec;
+            u64 ffsz = u64(fs::file_size(fs::path(abs), fec));
+            bool streamed = !fec && ffsz > apply_stream_min();
+            try {
+                if (streamed) {
+                    delta_apply_stream(abs, tmp_name(abs), ops, to, true,
+                                       apply_chunk_size());
+                } else {
+                    // small-file fast path (RAM bounded by the threshold law)
+                    std::vector<u8> base_bytes = read_file(abs);
+                    std::vector<u8> out2 = delta_apply(base_bytes.data(),
+                                                       base_bytes.size(), ops);
+                    Sha256 s2;
+                    s2.update(out2.data(), out2.size());
+                    u8 os2[32];
+                    s2.finish(os2);
+                    if (memcmp(os2, to, 32) != 0)
+                        throw Fail("post-patch hash mismatch for " + rel +
+                                   " — file not touched");
+                    write_file(tmp_name(abs), out2.data(), out2.size());
+                }
+            } catch (Fail&) {
                 throw Fail("post-patch hash mismatch for " + rel +
                            " — file not touched");
-            write_file(tmp_name(abs), out.data(), out.size());
+            }
             atomic_replace(tmp_name(abs), abs);
             rp.written.push_back(rel);
         } else if (op == OP_ADD) {

@@ -1,4 +1,14 @@
-<p align="center"><strong>ByTrader</strong> &bull; binary differ + patcher &bull; one file, any format &bull; no dependencies</p>
+<p align="center">
+  <img src="assets/logo_256.png" alt="ByTrader logo" width="150"/>
+</p>
+
+<h1 align="center">ByTrader</h1>
+
+<p align="center">
+  <strong>one .bytr &bull; any format &bull; hash-gated &bull; no dependencies</strong><br/>
+  Binary differ + patcher: download the difference, not the whole thing.
+  The file icon <em>is</em> the mark, so a .bytr never shows a blank-exe placeholder.
+</p>
 
 ---
 
@@ -9,6 +19,15 @@ diffs or `git pull`: **download the difference, not the whole thing**.
 It works on any bytes (exe, pdf, pck, 7z, whatever), it never patches
 anything whose hash does not match, and it is a single dependency-free
 static binary for Windows and Linux.
+
+**1.1 highlights** — path-carrying v2 patches (the full origin path rides
+along as a hint; the SHA-256 still decides), Program-Files-aware drop mode
+(searches the install folder for the target, then *asks* in the terminal for
+the folder — paste it, drag it, done), multi-core hashing on every core, a
+streaming applier for big files (RAM = ops + one chunk, never the whole
+file), chunk sizes chosen from **free RAM** at runtime, and a driver-only
+CUDA hashing path for NVIDIA machines (PTX loaded at runtime — no toolkit
+required; every detected GPU is used; falls back to the CPU pool cleanly).
 
 ## Usage
 

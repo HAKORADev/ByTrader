@@ -9,7 +9,11 @@
 //   - MIN_COPY: a match must be >= the window (24) to beat a literal
 //   - identical files encode to a single COPY (near-zero payload)
 #include "delta.hpp"
+#include "sha256.hpp"
+#include <array>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <unordered_map>
 
 namespace byt {
@@ -181,6 +185,76 @@ std::vector<u8> delta_apply(const u8* base, size_t base_n,
         }
     }
     return out;
+}
+
+std::array<u8, 32> delta_apply_stream(const std::string& base_path,
+                                      const std::string& out_path,
+                                      const std::vector<u8>& ops,
+                                      const u8 expected_out[32],
+                                      bool verify_expected,
+                                      u64 chunk_size) {
+    std::ifstream base(base_path, std::ios::binary);
+    if (!base) throw Fail("delta_apply_stream: cannot open base: " + base_path);
+    base.seekg(0, std::ios::end);
+    std::streamoff base_n = base.tellg();
+    if (base_n < 0) throw Fail("delta_apply_stream: cannot size base");
+    base.seekg(0, std::ios::beg);
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) throw Fail("delta_apply_stream: cannot open out: " + out_path);
+    if (chunk_size == 0) chunk_size = 4u << 20;
+    std::vector<char> buf;
+    buf.resize(size_t(chunk_size));
+    Sha256 s;
+    const u8* p = ops.data();
+    size_t n = ops.size(), o = 0;
+    while (o < n) {
+        u8 tag = p[o++];
+        if (tag == 0) {
+            u64 len = get_u64(p, o, n);
+            if (o + len > n) throw Fail("delta ops truncated (literal)");
+            // literals stream from the ops buffer in chunk_size pieces
+            u64 left = len, off = o;
+            while (left) {
+                u64 take = left < chunk_size ? left : chunk_size;
+                out.write(reinterpret_cast<const char*>(p + off),
+                          std::streamsize(take));
+                s.update(p + off, size_t(take));
+                off += take; left -= take;
+            }
+            o += size_t(len);
+        } else if (tag == 1) {
+            u64 src = get_u64(p, o, n);
+            u64 len = get_u64(p, o, n);
+            if (u64(base_n) < src || u64(base_n) < src + len)
+                throw Fail("delta ops reference outside base");
+            base.seekg(std::streamoff(src), std::ios::beg);
+            u64 left = len;
+            while (left) {
+                u64 take = left < chunk_size ? left : chunk_size;
+                base.read(buf.data(), std::streamsize(take));
+                if (size_t(base.gcount()) != size_t(take))
+                    throw Fail("delta_apply_stream: short base read");
+                out.write(buf.data(), std::streamsize(take));
+                s.update(reinterpret_cast<const u8*>(buf.data()), size_t(take));
+                left -= take;
+            }
+        } else {
+            throw Fail("unknown delta op tag");
+        }
+    }
+    out.flush();
+    if (!out) throw Fail("delta_apply_stream: write failed (disk full?)");
+    u8 d[32];
+    s.finish(d);
+    std::array<u8, 32> r;
+    memcpy(r.data(), d, 32);
+    if (verify_expected && memcmp(d, expected_out, 32) != 0) {
+        std::remove(out_path.c_str());
+        throw Fail(std::string("post-patch hash mismatch — output deleted "
+                               "(expected ") + hash_disp(expected_out) +
+                   ", got " + hash_disp(d) + ")");
+    }
+    return r;
 }
 
 }  // namespace byt

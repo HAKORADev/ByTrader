@@ -11,7 +11,7 @@ namespace byt {
 namespace fs = std::filesystem;
 
 static const char* HELP =
-    "ByTrader 1.0 — binary differ and patcher. File or folder, any format.\n"
+    "ByTrader 1.1 — binary differ and patcher. File or folder, any format.\n"
     "Hash-gated (SHA-256): a delta only applies to the exact state it was\n"
     "made from. MIT. No dependencies.\n"
     "\n"
@@ -88,9 +88,50 @@ static void print_result(const ResultPaths& rp) {
     for (auto& u : rp.unknown) std::cout << "  ignored : " << u << "\n";
 }
 
+#if defined(_WIN32)
+#include <io.h>
+static bool stdin_is_tty() { return _isatty(0) != 0; }
+#else
+#include <unistd.h>
+static bool stdin_is_tty() { return isatty(0) == 1; }
+#endif
+
 static int run_auto(const std::string& bytr, const std::string& root,
                     bool dry) {
     AutoResult r = auto_apply(bytr, root, dry);
+    // session-45 (Program-Files law): when the tool cannot resolve the
+    // target and the user can help, wait for a folder path. Works when the
+    // .bytr is double-clicked (console stays open) or dropped on the exe.
+    int asks = 0;
+    // interactive only for a human at a terminal (double-click / drop):
+    // scripted runs and the C API fail fast, exactly as before
+    while (!r.ok && r.need_input && !dry && stdin_is_tty() && asks < 3) {
+        std::cout << "\n" << r.prompt;
+        std::cout.flush();
+        std::string line;
+        if (!std::getline(std::cin, line)) break;
+        // strip quotes/whitespace (Explorer "Copy as path" adds quotes)
+        while (!line.empty() && (line.back() == '"' || line.back() == ' ' ||
+                                 line.back() == '\r'))
+            line.pop_back();
+        while (!line.empty() && (line.front() == '"' || line.front() == ' '))
+            line.erase(line.begin());
+        if (line.empty()) break;
+        asks++;
+        r = auto_apply(bytr, line, dry);
+    }
+    if (!r.ok && r.need_input && !stdin_is_tty()) {
+        // not interactive: surface the ask in the error text
+        std::fprintf(stderr, "bytrader: error: %s\n%s\n", r.error.c_str(),
+                     r.prompt.c_str());
+        return 1;
+    }
+    if (!r.ok && r.need_input && asks >= 3) {
+        std::fprintf(stderr, "bytrader: giving up after %d tries — put "
+                             "bytrader.exe next to the game (or drop the "
+                             "folder path in the terminal).\n", asks);
+        return 1;
+    }
     if (!r.ok) {
         std::fprintf(stderr, "bytrader: error: %s\n", r.error.c_str());
         return 1;
@@ -120,7 +161,7 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (cmd == "version" || cmd == "--version") {
-        std::cout << "ByTrader 1.0\n";
+        std::cout << "ByTrader 1.1\n";
         return 0;
     }
 

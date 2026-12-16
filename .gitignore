@@ -1,3 +1,5 @@
-build/
-*.o
-core
+build*/
+*.bytrtmp
+cc.err
+hello
+t/

@@ -18,6 +18,12 @@ struct AutoResult {
     std::string to_ver;    // version after a real run
     std::string message;   // one-line human summary
     std::string error;     // set when ok == false
+    // session-45 (Program-Files / pointed-search law): when resolution fails
+    // and the user can help, need_input=1 and prompt carries the exact ask
+    // ("point me at the folder that contains ..."). The CLI waits on stdin;
+    // library callers may render the prompt in their own UI.
+    bool need_input = false;
+    std::string prompt;
 };
 
 // Directory of the running bytrader binary (its own folder — the drop zone).

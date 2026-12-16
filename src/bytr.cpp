@@ -28,7 +28,7 @@ static void w_desc(std::vector<u8>& v, const Desc& d) {
     w_u64(v, d.size);
     v.insert(v.end(), d.sha, d.sha + 32);
 }
-static std::string r_str(const u8* p, size_t& o, size_t n) {
+std::string r_str(const u8* p, size_t& o, size_t n) {
     if (o + 2 > n) throw Fail("bytr: header truncated");
     u16 len = r_u16(p + o);
     o += 2;
@@ -130,20 +130,42 @@ std::vector<u8> blob_decode(const Bytr& b, const u8* p, u64 len) {
 
 // ------------------------------------------------------------ folder walks
 
+// session-45: parallel manifest hashing (all cores, chunk size from free
+// RAM). The walk stays serial (cheap stat calls); the SHA-256 work — the
+// expensive part — spreads across every core.
 std::vector<u8> folder_manifest_hash(const std::string& dir,
                                      std::vector<FileHash>* out_files,
                                      u64* out_size) {
-    std::vector<FileHash> files;
+    std::vector<fs::path> walk;
     u64 total = 0;
-    for (auto& e : fs::recursive_directory_iterator(
-             fs::path(dir), fs::directory_options::skip_permission_denied)) {
-        std::error_code ec;
-        if (!e.is_regular_file(ec)) continue;
+    std::error_code wec;
+    fs::recursive_directory_iterator it(
+        fs::path(dir), fs::directory_options::skip_permission_denied, wec), end;
+    if (!wec) {
+        while (it != end) {
+            std::error_code ec;
+            if (it->is_regular_file(ec)) {
+                walk.push_back(it->path());
+                total += u64(it->file_size(ec));
+            }
+            it.increment(wec);
+            if (wec) break;
+        }
+    }
+    std::vector<std::string> paths;
+    std::vector<std::string> rels;
+    for (auto& wp : walk) {
+        paths.push_back(wp.string());
+        rels.push_back(fs::relative(wp, dir).generic_string());
+    }
+    std::vector<std::array<u8, 32>> digests;
+    hash_files_parallel(paths, digests);
+    std::vector<FileHash> files;
+    files.reserve(rels.size());
+    for (size_t i = 0; i < rels.size(); i++) {
         FileHash fh;
-        fh.rel = fs::relative(e.path(), dir).generic_string();
-        std::vector<u8> h = hash_file(e.path().string());
-        memcpy(fh.sha, h.data(), 32);
-        total += u64(e.file_size(ec));
+        fh.rel = rels[i];
+        memcpy(fh.sha, digests[i].data(), 32);
         files.push_back(std::move(fh));
     }
     std::sort(files.begin(), files.end(),
@@ -206,8 +228,12 @@ std::vector<u8> create_file(const std::string& base_path,
     std::vector<u8>().swap(base);
 
     std::vector<u8> out;
-    out.insert(out.end(), {'B', 'Y', 'T', 'R', 1, 0, 0, 0});
+    // v2 (session-45): the base path's containing folder rides along as a
+    // resolution hint. v1 readers reject nothing — version byte bumped so
+    // v1 binaries fail LOUDLY instead of misparsing.
+    out.insert(out.end(), {'B', 'Y', 'T', 'R', 2, 0, 0, 0});
     w_u32(out, u32(ps.size()));
+    w_str(out, fs::path(base_path).parent_path().string());
     u8 flags = 0;
     if (compress) flags |= 1;
     if (dir != Dir::Down) flags |= 2;
@@ -366,8 +392,9 @@ std::vector<u8> create_folder(const std::string& base_path,
     }
 
     std::vector<u8> out;
-    out.insert(out.end(), {'B', 'Y', 'T', 'R', 1, 1, 0, 0});
+    out.insert(out.end(), {'B', 'Y', 'T', 'R', 2, 1, 0, 0});
     w_u32(out, u32(ps.size()));
+    w_str(out, fs::path(base_path).string());  // v2 root hint: the folder itself
     u8 flags = 0;
     if (compress) flags |= 1;
     if (dir != Dir::Down) flags |= 2;

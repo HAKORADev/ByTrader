@@ -17,4 +17,16 @@ inline std::vector<u8> delta_encode(const std::vector<u8>& base,
     return delta_encode(base.data(), base.size(), target.data(), target.size());
 }
 
+// session-45 streaming applier: base stays ON DISK (seeks), ops live in RAM
+// (they are the small part), the output streams to out_path with a running
+// SHA-256; expected_out (may be all-zero) is verified BEFORE the caller
+// replaces anything. RAM = ops + chunk buffers only. Returns the out digest.
+// Throws on any mismatch WITHOUT leaving a valid-looking file behind.
+std::array<u8, 32> delta_apply_stream(const std::string& base_path,
+                                      const std::string& out_path,
+                                      const std::vector<u8>& ops,
+                                      const u8 expected_out[32],
+                                      bool verify_expected,
+                                      u64 chunk_size);
+
 }  // namespace byt

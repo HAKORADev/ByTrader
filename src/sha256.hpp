@@ -32,4 +32,10 @@ private:
 // streaming file hash (1 MiB chunks)
 std::vector<u8> hash_file(const std::string& path);
 
+// session-45: hash many files across ALL CPU cores (chunk size from free
+// RAM). out[i] gets the digest of paths[i]; missing files yield all-zero
+// digests. Hashes are independent chains -> embarrassingly parallel.
+void hash_files_parallel(const std::vector<std::string>& paths,
+                         std::vector<std::array<u8, 32>>& out);
+
 }  // namespace byt
