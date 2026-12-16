@@ -11,7 +11,7 @@ namespace byt {
 namespace fs = std::filesystem;
 
 static const char* HELP =
-    "ByTrader 1.1 — binary differ and patcher. File or folder, any format.\n"
+    "ByTrader 1.2 — binary differ and patcher. File or folder, any format.\n"
     "Hash-gated (SHA-256): a delta only applies to the exact state it was\n"
     "made from. MIT. No dependencies.\n"
     "\n"
@@ -161,7 +161,7 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (cmd == "version" || cmd == "--version") {
-        std::cout << "ByTrader 1.1\n";
+        std::cout << "ByTrader 1.2\n";
         return 0;
     }
 

@@ -1,105 +1,82 @@
-<p align="center">
-  <img src="assets/logo_256.png" alt="ByTrader logo" width="150"/>
-</p>
+<p align="center"><img src="assets/logo_256.png" width="120" alt="ByTrader"></p>
 
-<h1 align="center">ByTrader</h1>
+# ByTrader
 
-<p align="center">
-  <strong>one .bytr &bull; any format &bull; hash-gated &bull; no dependencies</strong><br/>
-  Binary differ + patcher: download the difference, not the whole thing.
-  The file icon <em>is</em> the mark, so a .bytr never shows a blank-exe placeholder.
-</p>
+Binary differ and patcher for Windows and Linux. Give it two versions of a
+file or a folder, it writes a small `.bytr` patch; give the patch and the
+old version to the tool on another machine, and it produces the new version.
+Users download the difference instead of the whole build.
 
----
-
-ByTrader creates a small `.bytr` instruction file from two states of a file or
-a folder and applies it somewhere else — the same idea as Google Play's app
-diffs or `git pull`: **download the difference, not the whole thing**.
-
-It works on any bytes (exe, pdf, pck, 7z, whatever), it never patches
-anything whose hash does not match, and it is a single dependency-free
-static binary for Windows and Linux.
-
-**1.1 highlights** — path-carrying v2 patches (the full origin path rides
-along as a hint; the SHA-256 still decides), Program-Files-aware drop mode
-(searches the install folder for the target, then *asks* in the terminal for
-the folder — paste it, drag it, done), multi-core hashing on every core, a
-streaming applier for big files (RAM = ops + one chunk, never the whole
-file), chunk sizes chosen from **free RAM** at runtime, and a driver-only
-CUDA hashing path for NVIDIA machines (PTX loaded at runtime — no toolkit
-required; every detected GPU is used; falls back to the CPU pool cleanly).
+One static executable, no dependencies, MIT licensed. Works on any file
+type — executables, archives, game data, whatever.
 
 ## Usage
 
 ```bash
-# create an upgrade delta for one file
-bytrader credeo base v1.2.8 "game.exe" target v1.2.9 "game.exe" result "out/" compress
+# create a patch from an old and a new file
+bytrader credeo bi base v1.2.8 "game.exe" target v1.2.9 "game.exe" result "out/" compress
 
-# create a folder delta (up is the default; down = downgrade, bi = both)
+# or from an old and a new folder (add more targets for chains)
 bytrader credef up base "v1.0" target "v1.1" target "v1.2" result "patches/" compress
 
-# apply
+# apply a patch
 bytrader update "game.exe" patch "game_1723456.bytr"
-bytrader downgrade "v1.2" patch "patches.bytr"
 
-# auto / drop mode — also what happens when you drop a .bytr onto
-# bytrader.exe in Explorer
-bytrader "game_1723456.bytr"          # resolves the target under the folder
-                                     # bytrader itself lives in, validates by
-                                     # hash, applies, skips if already latest
-bytrader check "game_1723456.bytr"    # same, but nothing is written
-bytrader "patch.bytr" root "C:/Games/MyGame"   # search a specific folder
-
-# inspect (versions, sizes, hashes, delta sizes)
-bytrader info "file.bytr"
-bytrader help
+# or just run it next to the target (see drop mode below)
+bytrader "game_1723456.bytr"
+bytrader check "game_1723456.bytr"     # validate without writing
+bytrader info "game_1723456.bytr"      # versions, sizes, hashes
 ```
 
-## Drop / auto mode
+## Drop mode
 
-Put `bytrader.exe` anywhere inside the app folder (root or a subfolder),
-drop a `.bytr` patch on it (or run `bytrader patch.bytr`), and it:
+Put `bytrader.exe` in the app folder (or anywhere inside it) and drop a
+`.bytr` file onto it, or run `bytrader patch.bytr`. The tool finds what to
+patch, checks it, applies, and reports.
 
-1. resolves what to patch under the folder bytrader lives in — recorded
-   names first, then a name scan, then the folder bytrader sits in itself
-2. validates every candidate **by SHA-256** before touching anything —
-   names are hints, the hash decides
-3. applies the patch, or skips cleanly when the target is already at the
-   newest recorded version; intermediate states are stepped back to the
-   base first (when the patch carries a downgrade delta)
-4. errors clearly when nothing matches: not found, content mismatch, or
-   ambiguous matches are reported, never guessed
+Everything is decided by SHA-256, not by names:
 
-Library users get the same behavior from C: see `include/bytrader.h` and
-[LIBRARY.md](LIBRARY.md) (`bt_apply_auto`).
+- each `.bytr` records the hash of every state it was built from
+- a file or folder is only patched when its content hashes to one of those
+  states; anything else is refused
+- if the target was renamed or moved, it is still found by its content and
+  the report says so
+- if the target is already at the newest recorded version, nothing happens
+- if the target sits at an intermediate version, it is stepped back to the
+  base first (when the patch carries a downgrade delta)
+- several copies of the same content under one root are reported as
+  ambiguous rather than guessed at
+
+If nothing resolves (for example the tool sits in Program Files), it asks
+for the folder in the terminal instead of scanning quietly. Scripts and the
+C API never see that prompt — they get an error they can handle.
 
 ## The .bytr format
 
-- SHA-256 of every state and every file — **a delta refuses to patch a
-  mismatched thing** (wrong file, wrong version, partial state)
-- multi-target: many targets from one base in one `.bytr`; the tool knows
-  by hash what you have and what it can become
-- `up` / `down` / `bi` directions; `update` picks the newest target,
-  `target "ver"` selects one explicitly
-- folder mode walks names + counts + hashes: files with recognized hashes
-  are patched, missing ones restored, extra files are left alone
-- payloads are LZMA2 `-9` compressed (the SDK source is vendored — no
-  external tools are ever called)
-- patching writes to a temp file, verifies the hash, then swaps — a failed
-  patch never touches your original
+Patches are LZMA2-compressed delta instructions. Every state is identified
+by its SHA-256, and every write goes to a temp file that is hash-verified
+before it replaces the original, so a failed patch never touches your data.
+Folder patches walk the manifest: files with recognized hashes are patched,
+missing ones restored, extra files left alone and reported. The format has
+been stable since 1.0; older patches apply identically.
 
-## Build
+## Embedding
 
-```
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBYTR_STATIC=ON
+The engine also builds as a static library with a plain C API, so a
+launcher or installer can apply updates itself. See
+[LIBRARY.md](LIBRARY.md) and `examples/hello_bytrader.c`.
+
+## Building
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-That also builds `libbytrader_core.a` (the embeddable static library with
-the C API from `include/bytrader.h`). Windows cross build:
-`x86_64-w64-mingw32-cmake -S . -B build-win ...` or compile `src/lzma/*.c`
-with a C compiler and the rest with `x86_64-w64-mingw32-g++` (see the
-`-static` option in CMakeLists.txt).
+Cross-compiling for Windows works with any mingw-w64 toolchain; the
+Windows build is fully static. Large files are applied in streaming mode
+with chunk sizes based on free RAM, so memory use stays bounded
+regardless of file size.
 
 ## License
 

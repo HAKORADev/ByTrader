@@ -1,9 +1,9 @@
 # LIBRARY.md — embedding ByTrader
 
-ByTrader is not only a CLI: the whole engine builds as a small static
-library (`bytrader_core`) with a plain C API, so any launcher, installer,
-game, or script host can apply `.bytr` updates itself — with the exact
-same hash-gated, skip-if-latest semantics as the drop mode.
+ByTrader is also a small static library (`bytrader_core`) with a plain C
+API, so a launcher, installer, game, or script host can apply `.bytr`
+updates itself, with the same hash-gated, skip-if-latest behavior as the
+CLI's drop mode.
 
 ## What you ship
 
@@ -21,9 +21,9 @@ MyGame/                 <- your app folder (bytrader lives anywhere inside)
 patches/                <- your .bytr files, named however you like
 ```
 
-Users drop `patches/foo.bytr` onto `bytrader.exe` and done. The `.bytr`
-records every state's SHA-256, so the tool knows whether the app is at the
-base (patch it), an intermediate version (step back, then forward), or the
+Users drop `patches/foo.bytr` onto `bytrader.exe`. The `.bytr` records
+every state's SHA-256, so the tool knows whether the app is at the base
+(patch it), an intermediate version (step back, then forward), or the
 newest target (skip) — and refuses anything else.
 
 ## C API
@@ -65,7 +65,7 @@ language with a C FFI can call it. A working consumer lives in
 
 ## CLI from other tools
 
-Shelling out is equally supported and equally safe:
+Shelling out works the same way:
 
 ```
 bytrader "patch.bytr"               exit 0 = applied or already latest
@@ -79,9 +79,10 @@ stderr).
 ## Semantics guaranteed by the format
 
 - nothing is written unless the local content hash matches a recorded state
+- a renamed or moved target is still found by content and reported
 - patching goes to a temp file, the result hash is verified, then it swaps —
   a failed patch never corrupts the original
 - folder patches only touch recognized files; extras are reported, never
   deleted blindly
-- the `.bytr` format version (v1) is unchanged: patches built by older
-  ByTrader 1.0 releases apply identically
+- the format is unchanged since 1.0 (v2 patches only add a path hint):
+  patches built by older ByTrader releases apply identically

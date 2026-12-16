@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -41,7 +42,7 @@
 namespace byt {
 namespace fs = std::filesystem;
 
-static const char* BT_VERSION = "ByTrader 1.1";
+static const char* BT_VERSION = "ByTrader 1.2";
 
 std::string exe_dir() {
     std::error_code ec;
@@ -201,6 +202,134 @@ static std::vector<std::string> file_candidates(const Bytr& b,
     return out;
 }
 
+// ---- session-46: content discovery --------------------------------
+//
+// Names are hints; the SHA-256 is the law. A file the user renamed, or a
+// folder under a different name, still carries exactly the recorded bytes,
+// so it can be found by hashing alone. Both discovery passes run only
+// after the name-based candidates came up empty, and they inherit the
+// existing ambiguity law: one match wins, several matches refuse.
+
+struct Found {
+    std::string path;
+    int st;
+    std::string ver;
+};
+
+// Files: walk the root, keep only files whose SIZE equals some recorded
+// state (stat pre-scan — bytes are only read for plausible candidates),
+// hash them on all cores, classify. NEVER from a filesystem root — same
+// law as the name scan: recorded names live inside an app folder, and a
+// walk of / or C:/ never terminates cleanly (procfs/sysfs keep yielding).
+static bool is_fs_root(const std::string& dir) {
+    std::error_code ec;
+    fs::path p = fs::absolute(fs::path(dir), ec);
+    fs::path par = p.parent_path();
+    return par == p;  // / and X:/ have no parent distinct from themselves
+}
+
+static std::vector<Found> discover_files_by_hash(const Bytr& b,
+                                                 const std::string& root) {
+    std::vector<Found> out;
+    if (is_fs_root(root)) return out;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(
+        fs::path(root), fs::directory_options::skip_permission_denied, ec),
+        end;
+    if (ec) return out;
+    std::vector<std::string> plaus;
+    size_t visited = 0;
+    while (it != end && visited < 200000) {
+        std::error_code e2;
+        const fs::directory_entry& e = *it;
+        std::string p = norm(e.path());
+        if (e.is_regular_file(e2) && size_plausible(p, b)) plaus.push_back(p);
+        it.increment(ec);
+        if (ec) break;
+        visited++;
+    }
+    std::vector<std::array<u8, 32>> digs;
+    sha_of_files_parallel(plaus, digs);
+    for (size_t i = 0; i < plaus.size(); i++) {
+        std::string ver;
+        int s = classify_sha(digs[i].data(), b, &ver);
+        if (s != ST_UNKNOWN) out.push_back({plaus[i], s, ver});
+    }
+    return out;
+}
+
+// One stat-only pass recording every directory's recursive byte total
+// (each file is visited exactly once, its size attributed to ancestors).
+// statted is a HARD cap: entry returns early once the walk has seen enough
+// (a discovery pass must never grind through a huge tree it cannot help).
+static u64 dir_total(const fs::path& d, std::map<std::string, u64>* out,
+                     size_t& statted, size_t depth) {
+    if (statted >= 500000) return 0;
+    u64 total = 0;
+    std::error_code ec;
+    fs::directory_iterator it(
+        d, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec) return 0;
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        std::error_code e2;
+        const fs::directory_entry& e = *it;
+        if (e.is_directory(e2) && depth < 32) {
+            total += dir_total(e.path(), out, statted, depth + 1);
+        } else if (e.is_regular_file(e2)) {
+            u64 sz = u64(fs::file_size(e.path(), e2));
+            if (!e2) {
+                total += sz;
+                statted++;
+            }
+        }
+    }
+    if (out) (*out)[norm(d)] = total;
+    return total;
+}
+
+// Folders: renaming a folder does not change its manifest hash (the
+// recorded paths are relative to the folder itself), so the manifest still
+// classifies. Only folders whose total byte size equals a recorded state
+// get their manifest hashed — reading bytes is the expensive part.
+static std::vector<Found> discover_folders_by_hash(const Bytr& b,
+                                                   const std::string& root,
+                                                   bool include_root) {
+    std::vector<Found> out;
+    if (is_fs_root(root)) return out;
+    std::set<u64> sizes;
+    sizes.insert(b.base.size);
+    for (auto& t : b.targets) sizes.insert(t.desc.size);
+    sizes.erase(0);
+    if (sizes.empty()) return out;
+
+    std::map<std::string, u64> totals;
+    size_t statted = 0;
+    dir_total(fs::path(root), &totals, statted, 0);
+
+    std::string rn = norm(fs::path(root));
+    size_t hashed = 0;
+    for (auto& kv : totals) {
+        if (kv.first == rn && !include_root) continue;
+        if (!sizes.count(kv.second)) continue;
+        if (hashed >= 64) break;
+        hashed++;
+        std::vector<u8> lsha = folder_manifest_hash(kv.first);
+        std::string ver;
+        int s = classify_sha(lsha.data(), b, &ver);
+        if (s != ST_UNKNOWN) out.push_back({kv.first, s, ver});
+    }
+    return out;
+}
+
+// appended to success messages when the target was found by content
+static std::string note_content(const std::string& msg, bool by_content) {
+    return by_content
+               ? msg + " (target found by content — its name differs from "
+                       "the one recorded in the patch)"
+               : msg;
+}
+
 static AutoResult fill_counts(AutoResult r, const ResultPaths& rp) {
     r.written = int(rp.written.size());
     r.deleted = int(rp.deleted.size());
@@ -303,6 +432,7 @@ AutoResult auto_apply(const std::string& bytr_path,
             std::string from_ver;
             std::string mismatch_note;
             std::string seen_unknown;
+            bool found_by_content = false;
             for (auto& root : roots) {
                 std::vector<std::string> cands = file_candidates(b, root);
                 // size pre-scan: hash only plausible targets (session-45)
@@ -340,6 +470,28 @@ AutoResult auto_apply(const std::string& bytr_path,
                                     "target recorded in this .bytr — refusing";
             }
             if (what.empty()) {
+                // session-46 content discovery: a renamed file (or a copy
+                // under another name elsewhere in the root) still matches
+                // its recorded SHA-256 — find it without the name.
+                for (auto& root : roots) {
+                    std::vector<Found> f = discover_files_by_hash(b, root);
+                    if (f.size() > 1) {
+                        r.error = "ambiguous: " + std::to_string(f.size()) +
+                                  " files match the recorded states under " +
+                                  root + " (" + f[0].path + ", " + f[1].path +
+                                  ", ...) — patch them one at a time";
+                        return r;
+                    }
+                    if (f.size() == 1) {
+                        what = f[0].path;
+                        st = f[0].st;
+                        from_ver = f[0].ver;
+                        found_by_content = true;
+                        break;
+                    }
+                }
+            }
+            if (what.empty()) {
                 std::string nm = b.targets.empty()
                                      ? b.base.name
                                      : b.targets.back().desc.name;
@@ -362,10 +514,13 @@ AutoResult auto_apply(const std::string& bytr_path,
             if (r.state == ST_LAST) {
                 r.already_latest = true;
                 r.from_ver = r.to_ver = last.desc.ver;
-                r.message = "already at the latest version" +
-                            std::string(last.desc.ver.empty() ? ""
-                                                              : " (" + last.desc.ver + ")") +
-                            " — nothing to do";
+                r.message = note_content(
+                    "already at the latest version" +
+                        std::string(last.desc.ver.empty()
+                                        ? ""
+                                        : " (" + last.desc.ver + ")") +
+                        " — nothing to do",
+                    found_by_content);
                 r.ok = true;
                 return r;
             }
@@ -379,11 +534,13 @@ AutoResult auto_apply(const std::string& bytr_path,
                 }
                 if (dry_run) {
                     r.to_ver = last.desc.ver;
-                    r.message = "would update: " +
-                                (r.from_ver.empty() ? "intermediate state"
-                                                    : r.from_ver) +
-                                " -> base -> " +
-                                (last.desc.ver.empty() ? "latest" : last.desc.ver);
+                    r.message = note_content(
+                        "would update: " +
+                            (r.from_ver.empty() ? "intermediate state"
+                                                : r.from_ver) +
+                            " -> base -> " +
+                            (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                        found_by_content);
                     r.ok = true;
                     return r;
                 }
@@ -398,29 +555,35 @@ AutoResult auto_apply(const std::string& bytr_path,
                 r.unknown += u;
                 r.state = ST_LAST;
                 r.to_ver = last.desc.ver;
-                r.message = "updated: " +
-                            (r.from_ver.empty() ? "intermediate state"
-                                                : r.from_ver) +
-                            " -> " + (last.desc.ver.empty() ? "latest"
-                                                            : last.desc.ver);
+                r.message = note_content(
+                    "updated: " +
+                        (r.from_ver.empty() ? "intermediate state"
+                                            : r.from_ver) +
+                        " -> " + (last.desc.ver.empty() ? "latest"
+                                                       : last.desc.ver),
+                    found_by_content);
                 r.ok = true;
                 return r;
             }
             // ST_BASE
             if (dry_run) {
                 r.to_ver = last.desc.ver;
-                r.message = "would patch: " +
-                            (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
-                            (last.desc.ver.empty() ? "latest" : last.desc.ver);
+                r.message = note_content(
+                    "would patch: " +
+                        (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
+                        (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                    found_by_content);
                 r.ok = true;
                 return r;
             }
             ResultPaths rp = apply(b, bytr_path, r.what, 1, last.desc.ver);
             r = fill_counts(r, rp);
             r.to_ver = last.desc.ver;
-            r.message = "patched: " +
-                        (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
-                        (last.desc.ver.empty() ? "latest" : last.desc.ver);
+            r.message = note_content(
+                "patched: " + (b.base.ver.empty() ? "base" : b.base.ver) +
+                    " -> " +
+                    (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                found_by_content);
             r.ok = true;
             return r;
         }
@@ -440,6 +603,7 @@ AutoResult auto_apply(const std::string& bytr_path,
         std::string ver;
         int st = ST_UNKNOWN;
         bool have_state = false;
+        bool found_by_content_folder = false;
         std::string fallback;
         for (auto& root : roots) {
             std::vector<std::string> dir_cands;
@@ -477,6 +641,32 @@ AutoResult auto_apply(const std::string& bytr_path,
                 if (fallback.empty()) fallback = c;
             }
             if (have_state) break;
+        }
+        if (what.empty()) {
+            // session-46 content discovery: a renamed folder keeps its
+            // manifest hash — find it under the roots without the name.
+            bool folder_by_content = false;
+            for (auto& root : roots) {
+                bool deliberate = scoped || root == exe_root;
+                std::vector<Found> f =
+                    discover_folders_by_hash(b, root, deliberate);
+                if (f.size() > 1) {
+                    r.error = "ambiguous: " + std::to_string(f.size()) +
+                              " folders match the recorded states under " +
+                              root + " (" + f[0].path + ", " + f[1].path +
+                              ", ...) — patch them one at a time";
+                    return r;
+                }
+                if (f.size() == 1) {
+                    what = f[0].path;
+                    st = f[0].st;
+                    ver = f[0].ver;
+                    have_state = true;
+                    folder_by_content = true;
+                    break;
+                }
+            }
+            found_by_content_folder = folder_by_content;
         }
         if (what.empty()) what = fallback;
         if (what.empty()) {
@@ -529,10 +719,12 @@ AutoResult auto_apply(const std::string& bytr_path,
             r.already_latest = true;
             r.state = ST_LAST;
             r.to_ver = last.desc.ver;
-            r.message = "already at the latest version" +
-                        std::string(last.desc.ver.empty() ? ""
-                                                          : " (" + last.desc.ver + ")") +
-                        " — nothing to do";
+            r.message = note_content(
+                "already at the latest version" +
+                    std::string(last.desc.ver.empty() ? ""
+                                                      : " (" + last.desc.ver + ")") +
+                    " — nothing to do",
+                found_by_content_folder);
             r.ok = true;
             return r;
         }
@@ -544,8 +736,10 @@ AutoResult auto_apply(const std::string& bytr_path,
                 return r;
             }
             if (dry_run) {
-                r.message = "would update folder: " + ver + " -> base -> " +
-                            (last.desc.ver.empty() ? "latest" : last.desc.ver);
+                r.message = note_content(
+                    "would update folder: " + ver + " -> base -> " +
+                        (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                    found_by_content_folder);
                 r.ok = true;
                 return r;
             }
@@ -558,25 +752,31 @@ AutoResult auto_apply(const std::string& bytr_path,
             r.unknown += int(rp.unknown.size());
             r.state = ST_LAST;
             r.to_ver = last.desc.ver;
-            r.message = "folder updated: " + ver + " -> " +
-                        (last.desc.ver.empty() ? "latest" : last.desc.ver);
+            r.message = note_content(
+                "folder updated: " + ver + " -> " +
+                    (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                found_by_content_folder);
             r.ok = true;
             return r;
         }
         // ST_BASE
         if (dry_run) {
-            r.message = "would patch folder: " +
-                        (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
-                        (last.desc.ver.empty() ? "latest" : last.desc.ver);
+            r.message = note_content(
+                "would patch folder: " +
+                    (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
+                    (last.desc.ver.empty() ? "latest" : last.desc.ver),
+                found_by_content_folder);
             r.ok = true;
             return r;
         }
         ResultPaths rp = apply(b, bytr_path, what, 1, last.desc.ver);
         r = fill_counts(r, rp);
         r.to_ver = last.desc.ver;
-        r.message = "folder patched: " +
-                    (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
-                    (last.desc.ver.empty() ? "latest" : last.desc.ver);
+        r.message = note_content(
+            "folder patched: " +
+                (b.base.ver.empty() ? "base" : b.base.ver) + " -> " +
+                (last.desc.ver.empty() ? "latest" : last.desc.ver),
+            found_by_content_folder);
         r.ok = true;
         return r;
     } catch (const std::exception& e) {
