@@ -42,7 +42,7 @@ target_compile_options(bytrader PRIVATE -O2 -Wall)
 # .bytr files — a terminalophobic user double-clicking a .bytr sees the
 # ByTrader mark, not the blank-exe placeholder). Numeric ID 1 — see bytr.rc.
 if(WIN32 OR MINGW)
-  target_sources(bytrader PRIVATE build/bytr.rc)
+  target_sources(bytrader PRIVATE pkg/bytr.rc)
 endif()
 
 if(BYTR_STATIC)

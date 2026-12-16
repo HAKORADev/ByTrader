@@ -1,0 +1,36 @@
+// ByTrader — session-45 app resource script (the PvZ r5 law applied to
+// ByTrader itself): the VERSIONINFO resource MUST carry numeric ID 1 —
+// windres's preprocessor does not define the winver.h VS_VERSION_INFO macro,
+// so writing the macro name literally produces a string-named resource that
+// real Windows cannot find (FindResource(1, RT_VERSION) fails).
+1 ICON "logo.ico"
+
+1 VERSIONINFO
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "HAKORADev"
+            VALUE "FileDescription", "ByTrader — binary differ and patcher"
+            VALUE "FileVersion", "1, 1, 0, 0"
+            VALUE "InternalName", "bytrader"
+            VALUE "LegalCopyright", "MIT License (c) 2026 HAKORADev"
+            VALUE "OriginalFilename", "bytrader.exe"
+            VALUE "ProductName", "ByTrader"
+            VALUE "ProductVersion", "1, 1, 0, 0"
+            VALUE "Comments", "One .bytr, any format. Hash-gated (SHA-256): nothing is patched unless its content matches a recorded state. Multi-core hashing, streamed apply, path-carrying v2 patches."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
